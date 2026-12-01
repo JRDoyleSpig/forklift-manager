@@ -6254,20 +6254,28 @@ window.renderImportPreview=renderImportPreview;
 <script id="fm-financial-revamp-v210-prior-month-actual-only">
 /* =====================================================================
    FORKLIFT MANAGER — FINANCIAL REVAMP v2.10
-   PRIOR MONTH = ACCOUNTING REALITY, NOT A RE-RUN OF OLD FORECASTS
+   PRIOR MONTH = SAVED FORECAST UNTIL POSTING; FINAL ACTUAL AFTER CLOSE
 
    Fixes the September regression exposed after v2.9:
    - Historical repair/PM forecast rows are retained in Forecast History.
    - They must NOT be added back on top of NetSuite actuals when viewing a
      prior month later.
-   - For any prior month, the Budget headline / Month Tracker projection is
+   - For a prior month with posted actuals or a verified close, the Budget headline / Month Tracker projection is
      the latest NetSuite posted actual. Forecast-at-close remains available
      only as history / accuracy context.
    - Unresolved operational exposure belongs in the current/future month
      workflow (including approved carry-forward exposure), not retroactively
      inside the old month's projected total.
    ===================================================================== */
-window.FM_FINANCIAL_REVAMP_VERSION='2.10-prior-month-actual-only';
+window.FM_FINANCIAL_REVAMP_VERSION='2.10.1-pending-month-rollover';
+function fm210PendingMonth(ym){
+  return budgetIsPrior(ym)&&!budgetCloseInfo(ym).closed&&(ym===budgetShiftYM(todayISO().slice(0,7),-1)||['6022','6023'].some(code=>fm2SnapshotRecord(ym,code)||fm2LegacyExposureSnapshot(ym,code)));
+}
+function fm210SavedForecast(ym,code){
+  return fm2SnapshotRecord(ym,code)||fm2LegacyExposureSnapshot(ym,code);
+}
+function fm210HasPosted(ym){return transactions.some(t=>fmFinAuthority(t)&&String(t.transactionDate||'').startsWith(ym)&&['6022','6023'].includes(fmFinAccount(t)));}
+
 
 const fm210BaseBudgetSummary=budgetSummary;
 budgetSummary=function(ym){
@@ -6282,6 +6290,26 @@ budgetSummary=function(ym){
     x.risk22=budgetRisk(x.projected22,x.b22.amount);
     x.risk23=budgetRisk(x.projected23,x.b23.amount);
     x.drivers=[];
+    if(fm210PendingMonth(ym)){
+      x.pendingClose=true;
+      x.hasPosted=fm210HasPosted(ym);
+      x.savedForecasts={};
+      for(const [code,account,suffix] of [['6022',BUDGET_ACCOUNT_6022,'22'],['6023',BUDGET_ACCOUNT_6023,'23']]){
+        const snap=fm210SavedForecast(ym,code);
+        if(!snap)continue;
+        const amount=Number(snap.amount||0);
+        x.savedForecasts[code]=amount;
+        // A frozen aggregate is not a new expense. Never add it to posted actuals.
+        if(!x.hasPosted){
+          x['f'+suffix]=amount;
+          x['projected'+suffix]=amount;
+          x['remaining'+suffix]=x['b'+suffix].amount-amount;
+          x['risk'+suffix]=budgetRisk(amount,x['b'+suffix].amount);
+          x.drivers.push({key:'rollover:'+ym+':'+code,account,type:'Saved Month-End Forecast',forecastType:'Saved Month-End Forecast',amount,ym,confidence:'Historical',sourceType:'Budget Snapshot',sourceId:snap.sourceRecordId,basis:'Frozen forecast snapshot — awaiting NetSuite; not a posted expense',canOverride:false});
+        }
+      }
+    }
+
   }
   return x;
 };
@@ -6291,15 +6319,21 @@ renderBudget=function(){
   const r=fm210BaseRenderBudget();
   if(typeof budgetIsPrior==='function' && budgetIsPrior(budgetSelectedMonth)){
     const note=document.getElementById('budget-context-note');
+    const state=budgetSummary(budgetSelectedMonth);
     if(note) note.innerHTML='<b>Historical month — NetSuite accounting reality.</b> Projected/final spend now equals the latest NetSuite posted actual. Historical estimates and month-end forecast snapshots remain in Forecast History / Accuracy only and add $0 to this prior-month total.';
 
+    if(state.pendingClose){
+      const saved=['6022','6023'].map(code=>`${code}: ${state.savedForecasts[code]==null?'Not available':fmtMoney(state.savedForecasts[code])}`).join(' · ');
+      if(note)note.innerHTML='<b>Prior month — pending final accounting / close.</b> '+(state.hasPosted?'NetSuite amounts posted so far are provisional until final reconciliation. Saved forecasts are shown separately and are not added to actuals.':'Showing the saved month-end forecast until NetSuite accounting is available. No posted actuals yet; this is not a finalized month.')+' <b>Saved forecast:</b> '+saved;
+      document.querySelectorAll('#budget-summary-grid .stat-label').forEach(el=>{if(el.textContent.includes('Projected'))el.textContent=el.textContent.replace('Projected',state.hasPosted?'Provisional Actual':'Saved Forecast');});
+    }
     const grid=document.getElementById('budget-account-grid');
     if(grid){
       const x=budgetSummary(budgetSelectedMonth);
       grid.innerHTML=[
-        ['6022 Repair & Maintenance',x.b22.amount,x.a22,x.projected22,x.remaining22,x.risk22],
-        ['6023 Forklift Rental',x.b23.amount,x.a23,x.projected23,x.remaining23,x.risk23]
-      ].map(a=>`<div class="budget-account"><h3>${a[0]}</h3><div class="budget-line"><span>Monthly Budget</span><strong>${fmtMoney(a[1])}</strong></div><div class="budget-line"><span>NetSuite Posted</span><strong>${fmtMoney(a[2])}</strong></div><div class="budget-line"><span>Invoices Awaiting NetSuite</span><strong>${fmtMoney(0)}</strong></div><div class="budget-line"><span>Open Estimates / PM Forecasts</span><strong>${fmtMoney(0)}</strong></div><div class="budget-line"><span>Carry-Forward Exposure</span><strong>${fmtMoney(0)}</strong></div><div class="budget-line"><span>Projected Month End</span><strong>${fmtMoney(a[3])}</strong></div><div class="budget-line"><span>Remaining vs Budget</span><strong>${fmtMoney(a[4])}</strong></div><div class="budget-progress"><div class="${a[5].bar}" style="width:${Math.min(100,a[5].pct*100)}%"></div></div><span class="budget-risk ${a[5].cls}">${a[5].label}</span></div>`).join('');
+        ['6022 Repair & Maintenance',x.b22.amount,x.a22,x.projected22,x.remaining22,x.risk22,x.f22,x.savedForecasts?.['6022']],
+        ['6023 Forklift Rental',x.b23.amount,x.a23,x.projected23,x.remaining23,x.risk23,x.f23,x.savedForecasts?.['6023']]
+      ].map(a=>`<div class="budget-account"><h3>${a[0]}</h3><div class="budget-line"><span>Monthly Budget</span><strong>${fmtMoney(a[1])}</strong></div><div class="budget-line"><span>NetSuite Posted</span><strong>${fmtMoney(a[2])}</strong></div><div class="budget-line"><span>Invoices Awaiting NetSuite</span><strong>${fmtMoney(0)}</strong></div><div class="budget-line"><span>${x.pendingClose?'Saved Month-End Forecast (reference)':'Open Estimates / PM Forecasts'}</span><strong>${x.pendingClose?(a[7]==null?'—':fmtMoney(a[7])):fmtMoney(0)}</strong></div><div class="budget-line"><span>Carry-Forward Exposure</span><strong>${fmtMoney(0)}</strong></div><div class="budget-line"><span>${x.pendingClose?(x.hasPosted?'Provisional Actual':'Saved Forecast Projection'):'Projected Month End'}</span><strong>${fmtMoney(a[3])}</strong></div><div class="budget-line"><span>Remaining vs Budget</span><strong>${fmtMoney(a[4])}</strong></div><div class="budget-progress"><div class="${a[5].bar}" style="width:${Math.min(100,a[5].pct*100)}%"></div></div><span class="budget-risk ${a[5].cls}">${a[5].label}</span></div>`).join('');
     }
 
     // Keep Forecast History / Accuracy as the audit trail; the live Month Tracker
@@ -6308,7 +6342,12 @@ renderBudget=function(){
     if(tracker){
       const x=budgetSummary(budgetSelectedMonth);
       const cards=tracker.querySelector('.fm2-tracker-cards');
-      if(cards) cards.innerHTML=`<div class="service-card"><div class="label">6022 NetSuite Posted</div><div class="value">${fmtMoney(x.a22)}</div></div><div class="service-card"><div class="label">6022 Awaiting NetSuite</div><div class="value">${fmtMoney(0)}</div></div><div class="service-card"><div class="label">6022 Estimates / PM</div><div class="value">${fmtMoney(0)}</div></div><div class="service-card"><div class="label">6022 Projected</div><div class="value">${fmtMoney(x.a22)}</div></div><div class="service-card"><div class="label">6023 Projected</div><div class="value">${fmtMoney(x.a23)}</div></div>`;
+      if(cards) cards.innerHTML=`<div class="service-card"><div class="label">6022 NetSuite Posted</div><div class="value">${fmtMoney(x.a22)}</div></div><div class="service-card"><div class="label">6022 Awaiting NetSuite</div><div class="value">${fmtMoney(0)}</div></div><div class="service-card"><div class="label">6022 Estimates / PM</div><div class="value">${fmtMoney(0)}</div></div><div class="service-card"><div class="label">6022 Projected</div><div class="value">${fmtMoney(x.projected22)}</div></div><div class="service-card"><div class="label">6023 Projected</div><div class="value">${fmtMoney(x.projected23)}</div></div>`;
+      if(state.pendingClose){
+        if(cards)cards.innerHTML=`<div class="service-card"><div class="label">6022 NetSuite Posted</div><div class="value">${fmtMoney(state.a22)}</div></div><div class="service-card"><div class="label">6022 Saved Forecast</div><div class="value">${state.savedForecasts['6022']==null?'—':fmtMoney(state.savedForecasts['6022'])}</div></div><div class="service-card"><div class="label">6023 NetSuite Posted</div><div class="value">${fmtMoney(state.a23)}</div></div><div class="service-card"><div class="label">6023 Saved Forecast</div><div class="value">${state.savedForecasts['6023']==null?'—':fmtMoney(state.savedForecasts['6023'])}</div></div>`;
+        const table=tracker.querySelector('#fm-month-tracker-table');
+        if(table){const rows=fm2TrackerRows(budgetSelectedMonth).filter(row=>row.status===FM_POSTED);for(const d of state.drivers)rows.push({account:fm2DriverAccountCode(d),type:d.type,operationalAmount:d.amount,currentExpected:d.amount,status:'Expected / Forecast',basis:d.basis,reference:d.sourceId});table.innerHTML=fm2TrackerTableHTML(rows);fm2BindSortableTables();}
+      }
     }
   }
   return r;
