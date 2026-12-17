@@ -6996,7 +6996,7 @@ try{renderBudget();}catch(e){console.warn('Budget rollover initial render:',e);}
 <script>
 (()=>{
 'use strict';
-const now=()=>todayISO().slice(0,7), cents=n=>Math.round(Number(n)*100), review='Needs review', vendor='Awaiting vendor invoice', accounting='Awaiting NetSuite', planned='Scheduled / open', off='Excluded / deferred';
+const now=()=>todayISO().slice(0,7), cents=n=>Math.round(Number(n)*100), vendor='Awaiting vendor invoice', accounting='Awaiting NetSuite', planned='Scheduled / open', off='Excluded / deferred';
 const raw=fm2BestKnownForecasts, origEvidence=fm2OperationalEvidence;
 const normalized=s=>fm2Doc(s).replace(/[^A-Z0-9]/g,'');
 const isBill=d=>/^op:/.test(d.key||'')||['Service Event','Legacy Operational Transaction'].includes(d.sourceType)||/invoice/i.test(d.type||'');
@@ -7038,6 +7038,34 @@ function decisions(){return cached('decisions',()=>{
  }
  return m;
 })}
+
+// Use only explicit approvals. A later formal quote always takes precedence.
+function approvedPackage(c){
+ if(!c||fm29CaseCancelled(c))return null;
+ const formal=fm29ApprovedEstimate(c);
+ const entries=fm29CaseEvents(c).filter(e=>/^approved\s+\$[\d,.]+\s*k?\s+quote\b/i.test(String(e.description||'').trim()));
+ const e=entries.at(-1);
+ if(!e||formal&&e.serviceDate<=formal.e.serviceDate)return null;
+ const txt=e.description.trim();
+ if(!/\brental (?:is )?included (?:on (?:the )?invoice|in (?:the )?(?:quote|price|total))\b/i.test(txt)||/\b(excludes?|separate|additional|cancelled|revised|plus|not included)\b/i.test(txt))return null;
+ const m=txt.match(/^approved\s+\$([\d,.]+)\s*(k?)\s+quote\b/i);
+ const total=Number(m[1].replaceAll(',',''))*(m[2]?1000:1);
+ return total>0&&Number.isFinite(total)?{total,date:e.serviceDate}:null;
+}
+const oldFinancial=fm29RepairFinancialState;
+fm29RepairFinancialState=function(c){
+ return cached('financial:'+c.base.eventId,()=>{
+  const st=oldFinancial(c),pkg=approvedPackage(c);
+  if(!pkg)return st;
+  const later=st.actualRows.filter(t=>t.transactionDate>=pkg.date);
+  const billed=st.pending.filter(e=>e.serviceDate>=pkg.date);
+  const rentalCharges=transactions.filter(t=>fmFinAuthority(t)&&fmFinAccount(t)==='6023'&&t.forkliftId===c.base.forkliftId&&t.transactionDate>=pkg.date&&fm29DateInCaseWindow(t.transactionDate,c));
+  const credits=[...later,...rentalCharges].reduce((v,t)=>v+Number(t.amount||0),0);
+  const pending=billed.reduce((v,e)=>v+Number(e.vendorInvoiceAmount||0),0);
+  const remaining=st.closed&&(later.length||billed.length)?0:Math.max(0,cents(pkg.total-credits-pending)/100);
+  return {...st,packageInfo:pkg,expectedTotal:pkg.total,remaining,resolved:st.closed&&remaining===0&&!billed.length};
+ });
+};
 function evaluate(d,ym){
  const r={...d,baseAmount:d.amount,origin:d.ym,group:planned,info:d.basis||'',included:true};
  const c=d.sourceType==='Repair Case'?cached('cases',()=>new Map(repairCaseBundles().map(c=>[c.base.eventId,c]))).get(d.sourceId):null;
@@ -7051,31 +7079,33 @@ function evaluate(d,ym){
    (z.id===d.forkliftId&&/approved quote/i.test(source?.description)&&z.date>=d.date&&fm2DateDelta(z.date,d.date)<=60&&
    serviceEvents.some(e=>e.forkliftId===z.id&&z.doc&&normalized(e.reference)===z.doc&&e.serviceDate===z.date))
   ));
-  if(a.length||d.status===FM_CARRY||!normalized(d.reference)||/^phone$/i.test(d.reference)){
-   r.group=review;
-   r.info=(a.length?'Check posting '+a.slice(0,3).map(z=>[z.id,z.ref,z.date,fmtMoney(z.amount)].join(' · ')).join(' / ')+'. ':'Verify the document and posting. ')+(d.reference||'No invoice number')+' · '+(d.date||'')+' · Still included.';
-  }
-  if(strong.length===1){
-   r.included=false;r.group=review;
-   r.info='Excluded pending review. '+(superseded?'Superseded upload':'Approved quote matches a posted bill')+' · '+strong[0].id+' · '+strong[0].ref+' · '+strong[0].date+' · '+fmtMoney(strong[0].amount);
-  }
+  const ref=normalized(d.reference);
+  const documented=ref&&!/^(PHONE|NA|NONE|UNKNOWN|PENDING|TBD|NOINVOICE)$/.test(ref);
+  const caseId=d.caseId||fm2CaseIdFromNotes(source?.notes);
+  const linked=caseId&&repairCaseBundles().find(c=>c.base.eventId===caseId&&c.base.forkliftId===d.forkliftId);
+  const closedPeriod=d.date&&budgetCloseInfo(fm2YM(d.date)).by[fm2DriverAccountCode(d)]?.meta?.dataStatus==='Complete';
+  const inactive=fleet.some(f=>f.id===d.forkliftId&&/scrapped|sold|retired|disposed/i.test(f.status));
+  const matched=linked&&fm29RepairFinancialState(linked).actualRows.some(t=>t.invoiceNumber&&serviceEvents.some(e=>e.forkliftId===t.forkliftId&&normalized(e.reference)===normalized(t.invoiceNumber)&&e.serviceDate===t.transactionDate));
+  if(strong.length===1||!documented&&closedPeriod&&d.status===FM_CARRY&&(matched||inactive&&linked)){
+    r.included=false;
+    r.info=strong.length?'Already represented by '+strong[0].ref:matched?'Closed period with a linked posting':'Unnumbered service entry on an inactive unit after close';
+  }else if(!documented){
+    r.group=planned;r.type='Unconfirmed service amount';r.info='Service dated '+d.date+' · No confirmed invoice number';
+  }else r.info='Invoice '+d.reference+' · '+d.date+(d.status===FM_CARRY?' · Carried forward':'');
  }else if(c){
   const st=cached('state'+d.sourceId,()=>fm29RepairFinancialState(c)),f=fleet.find(f=>f.id===d.forkliftId);
   const disposed=/retired|disposed|scrapped|sold/i.test([c.status,f?.status].join(' '));
   if(st.closed&&!st.actualRows.length&&!st.pending.length){r.group=vendor;r.upload=c.base.eventId;r.info='Completed '+(c.latest.serviceDate||'')+' · '+r.info}
-  if(disposed||st.closed&&(st.actualRows.length||st.pending.length)){
-    r.group=review;r.included=false;
-    r.info=(disposed?'Disposed lift. ':'Completed repair. ')+'Estimate difference excluded. Matched '+fmtMoney(st.actualTotal)+' · Pending bills '+fmtMoney(st.pendingTotal)+' · Use Review if another bill is due.';
-  }
-  const note=fm29CaseEvents(c).slice().reverse().find(e=>/approv/i.test(e.description)&&/\$[\d,.]+\s*k\b|\$[\d,]{4,}/i.test(e.description));
-  if(note&&!st.closed&&!disposed&&(!st.approved||note.serviceDate>st.approved.e.serviceDate)){
-    r.group=review;r.info='Check newer approval before relying on this amount. '+note.description+' · '+d.basis;
+  if(disposed||st.closed&&(st.actualRows.length||st.pending.length)&&!st.packageInfo)r.included=false;
+  if(st.packageInfo){
+    r.info='Combined repair and rental estimate from '+st.packageInfo.date+' · '+fmtMoney(st.packageInfo.total)+' less subsequent charges';
+    r.confidence='Medium';r.type='Repair including rental';r.forecastType='Approved Estimate / Quote';
   }
  }else if(fm2DriverIsRental(d)){
   const rental=rentals.find(x=>d.sourceId?.startsWith((x.rentalId||x.spId)+':'));
   const caseId=fm2CaseIdFromNotes(rental?.notes);
-  const note=caseId&&serviceEvents.find(e=>repairCaseIdFromEvent(e)===caseId&&/rental.{0,25}includ|includ.{0,25}rental/i.test(e.description));
-  if(note){r.group=review;r.info='Check whether rental is included in the repair. '+note.description+' · '+d.basis}
+  const linked=caseId&&repairCaseBundles().find(c=>c.base.eventId===caseId&&c.base.forkliftId===d.forkliftId);
+  if(linked&&approvedPackage(linked)&&/historical rental fallback/i.test(d.basis)&&!(Number(rental.cost)>0))r.included=false;
  }
  const a=decisions().get(key(d));
  if(a&&a.mode!=='reset'&&a.base===cents(d.amount)&&a.fid===d.forkliftId){
@@ -7085,7 +7115,7 @@ function evaluate(d,ym){
    r.info=(a.to?'Deferred to '+a.to:a.amount?'Adjusted':'Excluded')+' · '+a.reason+' · Original '+fmtMoney(d.amount)+' · '+(d.basis||'');
  }
  if(!r.included)r.amount=0;
- r.type=!r.included?'Excluded from projection':r.group===vendor?'Completed repair':r.group===review&&isBill(d)?'Check invoice match':r.type;
+ r.type=!r.included?'Excluded from projection':r.group===vendor?'Completed repair':r.type;
  r.basis=r.info;return r;
 }
 function queue(ym){return cached('queue'+ym,()=>{
@@ -7102,54 +7132,27 @@ const summary=budgetSummary;
 budgetSummary=ym=>batch(()=>cached('summary'+ym,()=>summary(ym)));
 const all=budgetAllForecasts;
 budgetAllForecasts=()=>batch(()=>all());
-const labels=['All',review,vendor,accounting,planned,off];
+const labels=['Open forecast',vendor,accounting,planned];
 function draw(panel,ym){
- const rows=queue(ym).slice().sort((a,b)=>labels.indexOf(a.group)-labels.indexOf(b.group)||b.amount-a.amount);
- let filter=panel.dataset.filter||'All';
- if(!rows.some(d=>d.group===filter))filter='All';
- panel.classList.add('follow219');panel.style.marginBottom='14px';
- panel.innerHTML='<h3>Budget follow-up · '+esc(budgetMonthLabel(ym))+'</h3><p>These items feed Budget Drivers. Posted costs stay in the monthly tracker. A $0 projection is excluded. Only use Upload Invoice if the vendor document is missing.</p><nav></nav><div class="scroll219"><table><thead><tr><th>Next step</th><th>Lift / location</th><th>Projected</th><th>Reason / evidence</th><th>Action</th></tr></thead><tbody></tbody></table></div>';
+ const x=budgetSummary(ym),rows=x.drivers.slice().sort((a,b)=>labels.indexOf(a.group)-labels.indexOf(b.group)||b.amount-a.amount);
+ let filter=panel.dataset.filter||labels[0];
+ if(!rows.some(d=>d.group===filter))filter=labels[0];
+ panel.classList.add('follow219');
+ panel.innerHTML='<h3>Open costs · '+esc(budgetMonthLabel(ym))+'</h3><p>Repairs and PM '+fmtMoney(x.f22)+' &nbsp; · &nbsp; Rentals '+fmtMoney(x.f23)+' &nbsp; · &nbsp; Posted costs appear in the monthly tracker. Month-end imports reconcile automatically. Invoice uploads are optional.</p><nav></nav><div class="scroll219"><table><thead><tr><th>Status</th><th>Lift / location</th><th>Projected</th><th>Source</th><th>Documents</th></tr></thead><tbody></tbody></table></div>';
  const nav=panel.querySelector('nav'),body=panel.querySelector('tbody');
  for(const l of labels){
-  const items=rows.filter(d=>l==='All'||d.group===l);
+  const items=rows.filter(d=>l===labels[0]||d.group===l);
   const b=document.createElement('button');b.textContent=l+' ('+items.length+') · '+fmtMoney(items.reduce((s,d)=>s+d.amount,0));b.setAttribute('aria-pressed',String(l===filter));b.onclick=()=>{panel.dataset.filter=l;batch(()=>draw(panel,ym))};nav.append(b);
  }
- for(const d of rows.filter(d=>filter==='All'||d.group===filter)){
+ for(const d of rows.filter(d=>filter===labels[0]||d.group===filter)){
   const tr=body.insertRow();
-  tr.innerHTML='<td><b style="color:'+(d.group===review?'#975019':'#164e7c')+'">'+esc(d.group)+'</b><small>'+esc(d.type)+'</small></td><td>'+esc(d.forkliftId||'—')+' · '+esc(d.workroom||'—')+'<small>'+esc(d.vendor||'')+'</small></td><td><b>'+fmtMoney(d.amount)+'</b><small>'+fm2DriverAccountCode(d)+(d.included?'':' · excluded '+fmtMoney(d.baseAmount))+'</small></td><td>'+esc(d.info||'')+'</td><td></td>';
+  tr.innerHTML='<td><b style="color:'+'#164e7c'+'">'+esc(d.group)+'</b><small>'+esc(d.type)+'</small></td><td>'+esc(d.forkliftId||'—')+' · '+esc(d.workroom||'—')+'<small>'+esc(d.vendor||'')+'</small></td><td><b>'+fmtMoney(d.amount)+'</b><small>'+fm2DriverAccountCode(d)+(d.included?'':' · excluded '+fmtMoney(d.baseAmount))+'</small></td><td>'+esc(d.info||'')+'</td><td></td>';
   function button(label,fn){const b=document.createElement('button');b.className='copy-btn';b.textContent=label;b.onclick=fn;tr.lastChild.append(b)}
   if(d.upload&&d.included){
     button('Upload Invoice',()=>fm212OpenCompletedRepairInvoice(d.upload));
-    const c=repairCaseBundles().find(x=>x.base.eventId===d.upload),opts=c?fm212UnlinkedInvoiceCandidates(c):[];
-    if(opts.length===1)button('Use Existing '+fmtMoney(opts[0].vendorInvoiceAmount),()=>fm212LinkExistingInvoice(d.upload,opts[0].spId));
-    if(opts.length>1)tr.lastChild.append(opts.length+' possible invoices');
   }
-  if(d.sourceId)button('Review',()=>edit(d));
  }
  if(!body.rows.length)body.innerHTML='<tr><td colspan="5">No open items for this month.</td></tr>';
-}
-function edit(d){
- const dlg=document.createElement('dialog');
- dlg.style.cssText='border:1px solid #cedbe7;border-radius:12px;padding:22px;width:min(450px,90vw);margin:auto;color:#17385b;box-shadow:0 15px 50px #17385b33';
- dlg.innerHTML='<form style="display:grid;gap:12px"><h3>Review '+esc(d.forkliftId||'')+' · '+esc(d.workroom||'')+'</h3><div>'+esc(d.info||'')+'</div><div>Original '+fmtMoney(d.baseAmount)+' · Projected '+fmtMoney(d.amount)+'</div><select class="form-input" name="mode"><option value="adjust">Set remaining forecast</option><option value="clear">Clear forecast — no more expected</option>'+(d.origin===now()?'<option value="defer">Defer to '+budgetMonthLabel(fm2NextYM(now()))+'</option>':'')+'<option value="reset">Restore automatic calculation</option></select><input aria-label="Remaining forecast" class="form-input" type="number" name="amt" min="0.01" step="0.01" required value="'+Number(d.amount||d.baseAmount).toFixed(2)+'"><input class="form-input" required maxlength="180" name="reason" placeholder="Reason or invoice reference (required)"><small>Changes only this forecast. Posted costs and service documents stay unchanged. Rental decisions apply to this month’s rental line only.</small><div><button type="button" class="btn">Cancel</button> <button class="btn btn-primary" type="submit">Save decision</button></div></form>';
- document.body.append(dlg);dlg.onclose=()=>dlg.remove();dlg.querySelector('button').onclick=()=>dlg.close();
- const form=dlg.querySelector('form'),f=form.elements;
- f.mode.onchange=()=>{f.amt.disabled=f.mode.value!=='adjust'};
- form.onsubmit=async e=>{
-  e.preventDefault();
-  const mode=f.mode.value,reason=f.reason.value.trim(),amount=mode==='adjust'?Number(f.amt.value):mode==='clear'?0:mode==='defer'?d.amount||d.baseAmount:d.baseAmount;
-  if(!reason)return alert('Enter a reason.');
-  if(budgetIsPrior(d.ym)||budgetCloseInfo(d.ym).closed)return alert('This period is no longer open.');
-  const record={v:219,mode,reason,amount,to:mode==='defer'?fm2NextYM(d.origin):'',base:cents(d.baseAmount),fid:d.forkliftId};
-  const save=form.querySelector('[type=submit]');save.disabled=true;
-  try{
-   const token=await getToken();
-   await budgetWriteForecastHistory(token,{sourceType:d.sourceType,sourceId:key(d),forkliftId:d.forkliftId,account:d.account,amount,ym:d.ym,forecastType:'Revised Estimate',autoManual:'Manual Override',overrideReason:reason,notes:JSON.stringify(record)});
-   dlg.close();await loadBudgetData(token);renderBudget();renderServiceView();
-   if(decisions().get(key(d))?.reason!==reason)alert('Could not verify saved history. Refresh before making another change.');
-  }catch(err){alert('Check forecast history before retrying. '+err.message);save.disabled=false}
- };
- dlg.showModal();
 }
 const originalHistory=fm21HistoryRows;
 fm21HistoryRows=ym=>originalHistory(ym).map(h=>{
@@ -7159,10 +7162,15 @@ fm21HistoryRows=ym=>originalHistory(ym).map(h=>{
 const service=renderServiceView,budget=renderBudget;
 renderServiceView=function(...args){return batch(()=>{
  const r=service.apply(this,args),p=document.getElementById('fm29-completed-financial-panel');
- if(p)draw(p,now());return r;
+ if(p)draw(p,now());
+ if(document.getElementById('budget219')&&budgetSelectedMonth===now()&&!memo.has('rendering'))renderBudget();
+ return r;
 })};
 renderBudget=function(...args){return batch(()=>{
+ memo.set('rendering',true);
  const r=budget.apply(this,args),ym=budgetSelectedMonth;
+ const sp=document.getElementById('fm29-completed-financial-panel');
+ if(sp&&ym===now())draw(sp,ym);
  const anchor=document.getElementById('budget-driver-table')?.closest('.panel');
  if(anchor){
   let p=document.getElementById('budget219');
@@ -7171,14 +7179,14 @@ renderBudget=function(...args){return batch(()=>{
   if(!p.hidden)draw(p,ym);
   anchor.querySelectorAll('button[onclick*="budgetOverride"]').forEach(b=>b.remove());
   const t=anchor.querySelector('.panel-title');if(t)t.textContent='Budget Drivers';
-  const s=anchor.querySelector('.panel-head .muted');if(s)s.textContent='Posted costs plus included projections. Review open items in Budget follow-up.';
+  const s=anchor.querySelector('.panel-head .muted');if(s)s.textContent='Posted costs plus included projections. Amounts reconcile automatically at month end.';
  }
- for(const el of document.querySelectorAll('#budget-account-grid .budget-line span'))if(el.textContent==='Carry-Forward Exposure')el.textContent='Of pending invoices, carried forward';
+ for(const el of document.querySelectorAll('#budget-account-grid .budget-line span'))if(el.textContent==='Carry-Forward Exposure')el.textContent='Already included above · carried forward';
  return r;
 })};
 const help=document.querySelector('#view-help .help-topic');
-if(help)help.insertAdjacentHTML('beforebegin','<details class="help-topic"><summary>Budget follow-up and month-end matching</summary><div class="help-body"><p>Service / Hours shows this month. Forklift Budget shows the selected open month. Awaiting vendor invoice means a completed job needs documentation. Awaiting NetSuite means the amount is known. No second upload is needed. NetSuite costs count under the imported forklift ID even without a PDF.</p><p>Needs review flags possible duplicate charges, changed quotes and bundled rentals. Compare the invoice, unit and date before clearing. A completed job with a matched bill or a disposed lift may show an excluded estimate difference. Use Review to restore any additional amount owed. A deferred charge moves one month if still open. Decisions are saved with a reason in forecast history and can be reset. Check each recurring rental month separately.</p></div></details>');
-window.FM_FINANCIAL_REVAMP_VERSION='2.19';
+if(help)help.insertAdjacentHTML('beforebegin','<details class="help-topic"><summary>Open costs and month-end matching</summary><div class="help-body"><p>Import NetSuite transactions, upload the completed monthly budget and close as usual. No individual forecast approvals are required. The annual budget sets targets only. Open costs show outstanding amounts in both accounts. Posted transactions count against their imported forklift even without a PDF.</p><p>Matching uses invoice numbers and repair records. Equal amounts alone do not merge visits. Unnumbered entries tied to a posted repair or disposed lift leave the forecast after a complete close. This does not mark them paid. Documented pending invoices remain until matched. A combined approved quote that explicitly includes rental replaces the historical rental estimate. Posted charges take precedence.</p></div></details>');
+window.FM_FINANCIAL_REVAMP_VERSION='2.20';
 renderBudget();renderServiceView();
 })();
 </script>
