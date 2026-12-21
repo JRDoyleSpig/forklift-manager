@@ -243,7 +243,7 @@ tr.fleet-row:hover td{background:var(--accent-light)}
         <div class="table-wrap"><table id="fleet-table"></table></div>
       </section>
 
-      <section id="view-transactions" class="hidden">
+      <section id="view-transactions" class="hidden"><div id="cap222Tx" class="caplist222" hidden></div>
         <div class="section-header">
           <div>
             <div class="section-title">Forklift Transactions</div>
@@ -269,10 +269,11 @@ tr.fleet-row:hover td{background:var(--accent-light)}
           <div class="section-actions">
             <button class="btn primary" onclick="openRepairCaseModal()">+ Open Repair Case</button>
             <button class="btn primary" onclick="openWorkOrderModal()">Upload PM / Work Order / Invoice</button>
+            <button class="btn" id="cap222Open">Record asset invoice</button>
             <button class="btn" onclick="openStatusGuide()">Status Guide</button>
           </div>
         </div>
-        <div class="service-grid" id="service-stats"></div>
+        <div class="service-grid" id="service-stats"></div><div id="cap222Service" class="caplist222" hidden></div>
         <div class="panel" style="margin-bottom:14px"><div class="panel-head"><div class="panel-title">Open Repair Cases</div><span class="muted" style="font-size:10px">Double-click a case to add an update, work order, hours, rental, or close it</span></div><div class="service-table-wrap"><table id="repair-cases-table"></table></div></div>
         <div class="service-two">
           <div class="panel"><div class="panel-head"><div class="panel-title">Open Rentals / Missing Cost</div><span class="muted" style="font-size:10px">Double-click to manage status, upload invoice, or record cost</span></div><div class="service-table-wrap"><table id="open-rentals-table"></table></div></div>
@@ -587,7 +588,17 @@ function mapTransaction(i){
     workroom:String(txv(i,'Workroom')||'')
   };
 }
+function cap222Read(e){
+ const line=String(e.notes||'').split('CAPITAL_INVOICE_V1=').pop();
+ if(!String(e.eventId||'').startsWith('CAPINV-')||!line.startsWith('{'))return null;
+ try{const a=JSON.parse(line.slice(0,line.indexOf('}')+1));return a.caseId&&a.total>0&&a.ref?{...a,fid:e.forkliftId,spId:e.spId,eventId:e.eventId,vendor:e.vendor}:null}catch{return null}
+}
+function cap222All(){return serviceEvents.filter(e=>!e.voidStatus).map(cap222Read).filter(Boolean)}
+function cap222Rental(r){return !!r?.rentalId&&cap222All().some(a=>a.rental===r.rentalId&&a.fid===r.forkliftId)}
+
+let cap222Posted=[];
 async function loadTransactions(token){
+  cap222Posted=[];
   txLoadError='';transactions=[];
   try{
     await loadTransactionFields(token);
@@ -597,7 +608,9 @@ async function loadTransactions(token){
       if(!r.ok)throw new Error('Could not read Forklift Transactions (HTTP '+r.status+').');
       const d=await r.json();all=all.concat(d.d.results);url=d.d.__next||null;
     }
-    transactions=all.map(mapTransaction);
+    const mapped=all.map(mapTransaction);
+    cap222Posted=mapped.filter(t=>String(t.transactionId).startsWith('NSCAP-'));
+    transactions=mapped.filter(t=>!String(t.transactionId).startsWith('NSCAP-'));
   }catch(err){
     console.error(err);txLoadError=err.message||String(err);
   }
@@ -4717,7 +4730,7 @@ function fm2ServiceInvoiceEvidence(ym){
   }));
 }
 function fm2RentalInvoiceEvidence(ym){
-  return rentals.filter(r=>Number(r.cost)>0&&fm2YM(r.endDate||r.startDate)===ym).map(r=>({
+  return rentals.filter(r=>!cap222Rental(r)&&Number(r.cost)>0&&fm2YM(r.endDate||r.startDate)===ym).map(r=>({
     evidenceKey:`RNT:${r.spId}`,docKey:fm2Key(r.forkliftId,r.invoice),date:r.endDate||r.startDate,account:'6023',forkliftId:r.forkliftId,workroom:r.workroom||fleet.find(f=>f.id===r.forkliftId)?.workroom||'',vendor:r.vendor,reference:r.invoice,amount:Number(r.cost),rentalId:r.rentalId,kind:'Rental Invoice',accountingStatus:r.accountingStatus||FM_INVOICE,netSuiteAmount:r.netSuitePostedAmount,netSuiteDocument:r.netSuiteDocument,source:'Rental'
   }));
 }
@@ -5046,7 +5059,7 @@ function fm3NSRowsForDoc(g){
   const doc=String(g.invoiceNumber||'').trim().toUpperCase();
   let rows=transactions.filter(t=>fm3TrueNetSuite(t)&&String(t.invoiceNumber||'').trim().toUpperCase()===doc);
   if(g.forkliftId){const x=rows.filter(t=>t.forkliftId===g.forkliftId);if(x.length)rows=x;}
-  return rows;
+  return rows.filter(t=>fmFinAccount(t)===g.accountCode);
 }
 nsExistingForDoc=function(g){return fm3NSRowsForDoc(g);};
 nsReconcileExisting=function(g){
@@ -5070,11 +5083,12 @@ function fm3ApplyCrossDocumentForklift(groups){
 }
 function fm3Recalc(g){
   g.total=Number(g.lines.reduce((s,r)=>s+Number(r.amount||0),0).toFixed(2));
+  if(cap222Prepare(g))return g;
   g.rentalEvidence=nsRentalEvidence(g);
   if(!g.forkliftId)g.forkliftId=nsSuggestForkliftForGroup(g);
   g.workroom=nsHistoricalWorkroom(g.forkliftId,g.transactionDate,g.workroom||nsResolveWorkroom(g.sourceWorkroom));
-  g.rentalMatch=nsFindRentalMatch(g);
-  g.operationalMatch=fm3OperationalMatch(g);
+  g.rentalMatch=g.capRecord?null:nsFindRentalMatch(g);
+  g.operationalMatch=g.capRecord?null:fm3OperationalMatch(g);
   if(g.accountCode==='6023'){g.category='Rental';g.serviceCall=false;}
   else{
     const matchedPM=String(g.operationalMatch?.serviceType||'').toLowerCase()==='pm';
@@ -5084,7 +5098,7 @@ function fm3Recalc(g){
     else if(g.serviceCall==null)g.serviceCall=fm3LegacyServiceCall(g)||g.lines.some(r=>r.amount>=300)&&!g.lines.some(r=>/credit/i.test(r.sourceType||''));
   }
   g.existing=nsReconcileExisting(g);
-  const counts={};transactions.filter(fm3TrueNetSuite).forEach(t=>{const k=nsLineExactKey(t);counts[k]=(counts[k]||0)+1;});
+  const counts={};transactions.filter(fm3TrueNetSuite).forEach(t=>{if(fmFinAccount(t)!==g.accountCode)return;const k=nsLineExactKey(t);counts[k]=(counts[k]||0)+1;});
   const seen={};g.lines.forEach(r=>{r.forkliftId=g.forkliftId;r.workroom=g.workroom;r.category=g.category;const k=nsLineExactKey(r);seen[k]=(seen[k]||0)+1;r.lineDuplicate=seen[k]<=(counts[k]||0);});
   const saved=nsSavedExclusions()[nsDocKey(g)];
   if(saved?.action?.startsWith('exclude'))g.action=saved.action;
@@ -5149,6 +5163,8 @@ async function fm3Import(){
     for(const g of approved){
       try{
         fm3Recalc(g);
+        if(g.action!=='import')continue;
+        if(g.assetOnly){await cap222Post(token,etype,g);created++;continue}
         if(g.accountCode==='6023'){
           const id=`NSR-${g.transactionDate.replaceAll('-','')}-${String(g.invoiceNumber||'NODOC').replace(/[^A-Za-z0-9]/g,'').slice(-18)}-${g.forkliftId.replace('#','F')}`;
           await createTransactionLine(token,etype,{id,forkliftId:g.forkliftId,date:g.transactionDate,workroom:g.workroom,reference:g.invoiceNumber,amount:g.total,vendor:g.vendor,category:'Rental',serviceCall:false,hours:null,downtime:null,rentalRequired:true,description:`NetSuite 6023 rental invoice (${g.lines.length} accounting lines consolidated)`,notes:`NetSuite rental import | Expense Type: Rental | Account: 6023 | Source workroom: ${g.sourceWorkroom} | Lines: ${g.lines.length}`,serviceEventId:'',rentalId:g.rentalMatch?.rental?.rentalId||'',sourceSystem:'NetSuite',glAccount:'6023',netSuitePeriod:String(g.transactionDate).slice(0,7)});created++;
@@ -5157,7 +5173,7 @@ async function fm3Import(){
           let serviceUsed=false,occ={};
           for(const r of g.lines){if(r.lineDuplicate)continue;const k=nsLineExactKey({...r,forkliftId:g.forkliftId});if(occ[k]===undefined)occ[k]=transactions.filter(t=>fm3TrueNetSuite(t)&&nsLineExactKey(t)===k).length;occ[k]++;const id=importTxId({transactionDate:r.transactionDate,forkliftId:g.forkliftId,invoiceNumber:g.invoiceNumber,amount:r.amount},occ[k]);const serviceCall=g.category==='Repair / Expense'&&g.serviceCall&&!serviceUsed&&r.amount>0;if(serviceCall)serviceUsed=true;await createTransactionLine(token,etype,{id,forkliftId:g.forkliftId,date:g.transactionDate,workroom:g.workroom,reference:g.invoiceNumber,amount:r.amount,vendor:g.vendor,category:g.category,serviceCall,hours:null,downtime:null,rentalRequired:false,description:'NetSuite accounting line',notes:[r.memo?`NetSuite Memo: ${r.memo}`:'',`Account: ${g.accountCode}`].filter(Boolean).join(' | '),serviceEventId:'',rentalId:'',sourceSystem:'NetSuite',glAccount:g.accountCode,netSuitePeriod:String(g.transactionDate).slice(0,7)});created++;}
         }
-        await fmFinReconcileGroup(token,g);
+        if(!g.capRecord)await fmFinReconcileGroup(token,g);
       }catch(e){failed.push({invoice:g.invoiceNumber,error:e.message||String(e)});}
     }
     closeImportModal();tokenCache=null;await loadData(true);
@@ -5181,6 +5197,7 @@ try{
 window.FM_FINANCIAL_WORKFLOW_VERSION='2026-10-06-v2.3-variance-fix';
 
 function fm3OperationalAmount(g){
+  if(g.assetOnly)return g.capRecord.total;
   // Strongest structured operational amount first.
   const m=g?.operationalMatch;
   if(g?.accountCode==='6023'){
@@ -6299,7 +6316,7 @@ renderServiceView=function(){
 
 /* ---------- NetSuite importer: repair-case matching ---------- */
 function fm29CasesForGroup(g){
-  if(g.accountCode!=='6022'||g.category==='PM Service'||!g.forkliftId)return [];
+  if(g.capRecord||g.accountCode!=='6022'||g.category==='PM Service'||!g.forkliftId)return [];
   const fake={forkliftId:g.forkliftId,transactionDate:g.transactionDate,invoiceNumber:g.invoiceNumber,vendor:g.vendor};
   const cases=repairCaseBundles().filter(c=>!fm29CaseCancelled(c)&&c.base.forkliftId===g.forkliftId&&fm29DateInCaseWindow(g.transactionDate,c));
   const ref=String(g.invoiceNumber||'').trim().toUpperCase(),exact=cases.filter(c=>ref&&fm29CaseRefs(c).has(ref));
@@ -6309,7 +6326,7 @@ function fm29CasesForGroup(g){
 const fm29BaseNsRecalcGroup=nsRecalcGroup;
 nsRecalcGroup=function(g){
   fm29BaseNsRecalcGroup(g);
-  if(g.accountCode!=='6022'||g.category==='PM Service')return g;
+  if(g.capRecord||g.assetOnly||g.accountCode!=='6022'||g.category==='PM Service')return g;
   let candidates=fm29CasesForGroup(g);g.repairCaseCandidates=candidates;
   if(g.fm29ManualCaseId){const chosen=candidates.find(c=>c.base.eventId===g.fm29ManualCaseId)||repairCaseBundles().find(c=>c.base.eventId===g.fm29ManualCaseId);if(chosen){g.repairCaseMatch=chosen;g.action=g.existing?.kind==='exact-sum'?'skip':'import';g.exceptionReason='';if(!g.operationalMatch)g.operationalMatch=chosen.latest||chosen.base;return g;}}
   if(candidates.length===1){g.repairCaseMatch=candidates[0];if(!g.operationalMatch)g.operationalMatch=candidates[0].latest||candidates[0].base;}
@@ -7112,7 +7129,7 @@ function matches(d){
 }
 fm2OperationalEvidence=function(ym){
  const prior=budgetIsPrior(ym);
- return origEvidence(ym).filter(e=>prior||e.accountingStatus!==FM_CARRY||ym===now()).map(e=>{
+ return origEvidence(ym).filter(e=>!e.rentalId||!cap222All().some(a=>a.rental===e.rentalId)).filter(e=>prior||e.accountingStatus!==FM_CARRY||ym===now()).map(e=>{
   if(prior||e.posted||!e.forkliftId)return e;
   const ref=normalized(e.reference);
   if(ref.length>=5&&matches(e).some(a=>a.id===e.forkliftId&&a.doc===ref))return {...e,posted:true};
@@ -7147,6 +7164,7 @@ const oldFinancial=fm29RepairFinancialState;
 fm29RepairFinancialState=function(c){
  return cached('financial:'+c.base.eventId,()=>{
   const st=oldFinancial(c),pkg=approvedPackage(c);
+  if(cap222All().some(a=>a.caseId===c.base.eventId&&a.fid===c.base.forkliftId))return {...st,remaining:0,resolved:true,pending:[],pendingTotal:0};
   if(!pkg)return st;
   const later=st.actualRows.filter(t=>t.transactionDate>=pkg.date);
   const billed=st.pending.filter(e=>e.serviceDate>=pkg.date);
@@ -7211,7 +7229,7 @@ function evaluate(d,ym){
 }
 function queue(ym){return cached('queue'+ym,()=>{
  if(budgetCloseInfo(ym).closed)return [];
- const list=collect(ym).slice();
+ const list=collect(ym).filter(d=>!cap222All().some(a=>a.fid===d.forkliftId&&((d.sourceType==='Repair Case'&&d.sourceId===a.caseId)||(a.rental&&d.sourceType==='Rental'&&(d.sourceId===a.rental||String(d.sourceId).startsWith(a.rental+':'))))));
  if(budgetIsPrior(ym))return list.map(d=>({...d,group:isBill(d)?accounting:planned,included:true,info:d.basis}));
  if(ym!==now()&&[...decisions().values()].some(a=>a.to===ym)){
   for(const d of collect(now()))if(decisions().get(key(d))?.to===ym&&!list.some(z=>key(z)===key(d)))list.push(d);
@@ -7284,5 +7302,185 @@ renderBudget();renderServiceView();
 })();
 </script>
 
-</body>
-</html>
+<style>
+#cap222{width:min(565px,94vw);margin:auto;padding:22px;border:1px solid #cad8e7;border-radius:12px;color:#17334f;box-shadow:0 16px 60px #1235}
+#cap222::backdrop{background:#12263988}
+#cap222 h2{font-size:18px;margin:0 0 10px}
+#cap222 p,.caplist222 p{font-size:12px;line-height:1.55;margin:6px 0}
+#cap222 label{display:grid;gap:5px;font-size:12px;margin:10px 0}
+#cap222 input,#cap222 select{width:100%;min-width:0;font-size:13px;padding:8px;border:1px solid #bcccdc;border-radius:5px}
+#cap222 .pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+#cap222 .tip{background:#ecf5fc;padding:10px;border-radius:5px}
+.caplist222{padding:12px 15px;margin:10px 0 14px;border:1px solid #d6e1eb;border-radius:8px;background:white;font-size:13px}
+.caplist222 div{border-top:1px solid #e4eaf0;margin-top:7px;padding-top:6px}
+</style>
+<dialog id="cap222"><form>
+<h2>Record asset invoice</h2>
+<p>Link the PDF to a repair. The invoice replaces the case estimate and stays outside 6022 and 6023 until operating charges post in NetSuite.</p>
+<label>Repair and forklift<select name="job" required></select></label>
+<label>Vendor invoice PDF<input name="pdf" type="file" accept=".pdf,application/pdf" required></label>
+<div class="pair"><label>Invoice number<input name="ref" required maxlength="70"></label><label>Invoice date<input type="date" name="day" required></label></div>
+<label>Invoice total including tax ($)<input type="number" name="total" step=".01" min=".01" required></label>
+<section><label>Rental on this invoice<select name="rent"></select></label>
+<div class="pair"><label>Actual pickup date<input type="date" name="pickup"></label><label>Rental line before tax ($)<input name="part" type="number" min="0" step=".01"></label></div></section>
+<p class="tip">The rental amount is included in the total. Saving marks the selected rental returned and complete. No additional rental bill or NetSuite posting will be created.</p>
+<p role="status" style="color:#81400b"></p>
+<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px"><button type="button" class="btn">Cancel</button><button class="btn primary" type="submit">Save asset invoice</button></div>
+</form></dialog>
+<script>
+function cap222Find(g){
+ const memo=g.lines.map(x=>x.memo||'').join(' '),fid=nsValidMemoForklift(memo)||nsSerialForklift(memo)||g.forkliftId;
+ const matches=cap222All().filter(a=>{
+  if(fm2Doc(a.ref)!==fm2Doc(g.invoiceNumber)||fid&&fid!==a.fid)return false;
+  const v=nsNorm(g.vendor||''),s=nsNorm(a.vendor||'');
+  return fid===a.fid||v.length>=4&&s.length>=4&&(v.startsWith(s)||s.startsWith(v));
+ });
+ return matches.length===1?matches[0]:null;
+}
+function cap222Prepare(g){
+ const a=cap222Find(g);g.capRecord=a;g.assetOnly=false;
+ if(a)g.forkliftId=a.fid;
+ if(['6022','6023'].includes(g.accountCode))return false;
+ const label=String(g.lines[0]?.account||'');
+ const match=a&&g.accountCode&&/\b(asset[s]?|equipment|machinery|forklift[s]?|capital(?:ized)?|improvements?)\b/i.test(label)&&!/depreciation|expense|payable|receivable|maintenance|rental/i.test(label);
+ const prior=cap222Posted.filter(t=>t.forkliftId===a?.fid&&fm2Doc(t.invoiceNumber)===fm2Doc(g.invoiceNumber)&&t.transactionDate===g.transactionDate&&cap222GL(t)===g.accountCode);
+ const sum=prior.reduce((v,t)=>v+t.amount,0);
+ g.assetOnly=!!match;g.workroom=fleet.find(f=>f.id===g.forkliftId)?.workroom||g.sourceWorkroom||'';
+ g.category=match?'Capitalized improvement':'Outside operating accounts';g.rentalEvidence={kind:'na',label:''};g.operationalMatch=null;g.rentalMatch=null;g.legacyRows=[];g.serviceCall=false;
+ g.action=!match?'exclude-other':!prior.length?'import':Math.abs(sum-g.total)<.005?'skip':'exception';
+ g.exceptionReason=g.action==='exception'?'Existing asset posting differs from the uploaded amount.':'';
+ g.existing={kind:prior.length?'exact-sum':'none',rows:prior,text:g.exceptionReason||(!match?'Outside 6022/6023. No matching asset invoice.':prior.length?'Asset already recorded':'Asset invoice matched')};
+ return true;
+}
+function cap222GL(t){return String((String(t.notes||'').match(/Asset GL: (\d+)/)||[])[1]||t.glAccount||'')}
+async function cap222Post(token,etype,g){
+ const a=g.capRecord;
+ await createTransactionLine(token,etype,{id:'NSCAP-'+a.spId+'-'+g.accountCode+'-'+g.transactionDate,forkliftId:a.fid,date:g.transactionDate,reference:g.invoiceNumber,workroom:g.workroom,amount:g.total,vendor:g.vendor||a.vendor,category:'Capitalized improvement',description:'NetSuite asset improvement',notes:'Asset GL: '+g.accountCode+' | '+g.lines[0].account+' | '+g.lines.map(x=>x.memo).filter(Boolean).join(' / '),serviceCall:false,rentalRequired:false,sourceSystem:'NetSuite',glAccount:g.accountCode,serviceEventId:a.eventId,netSuitePeriod:g.transactionDate.slice(0,7)});
+}
+function cap222Parse(text,fileName){
+ const flat=text.replace(/\s+/g,' '),date=flat.match(/\b(\d{1,2}\/\d{1,2}\/\d{4})\b/)?.[1];
+ const ref=fileName.match(/^Inv[_ -]+(\d+)\b(?=_|\.| |$)/i)?.[1]||fileName.match(/^Inv_(\d+)_/i)?.[1]||flat.match(/invoice\s*#\s*(?:\d+\/\d+\/\d+\s*)?(\d{4,})\b/i)?.[1];
+ const price=s=>s?s.replace(/[$,\s]/g,''):'';
+ const total=flat.match(/\bTotal\s*\$\s*([\d,]+\.\d\d)/i)?.[1]||flat.match(/Balance Due\s*\$\s*([\d,]+\.\d\d)/i)?.[1];
+ const line=text.split('\n').find(l=>/forklift rental.*rate/i.test(l))||'';
+ return {ref:ref||'',day:date?nsDateISO(date):'',total:price(total),part:price((line.match(/[\d,]+\.\d\d/g)||[]).at(-1))};
+}
+function cap222Render(host,fid=''){
+ if(!host)return;
+ const all=cap222All().filter(a=>!fid||a.fid===fid);host.hidden=!all.length;host.innerHTML='';
+ if(!all.length)return;
+ const title=document.createElement('strong');title.textContent='Asset invoices · separate from operating costs';host.append(title);
+ for(const a of all){
+  const same=t=>t.forkliftId===a.fid&&fm2Doc(t.invoiceNumber)===fm2Doc(a.ref);
+  const assets=cap222Posted.filter(same),ops=transactions.filter(t=>same(t)&&fmFinAuthority(t));
+  const sum=rows=>rows.reduce((v,t)=>v+Number(t.amount||0),0);
+  const left=Math.round((a.total-sum(assets)-sum(ops))*100)/100;
+  const rental=rentals.find(r=>r.rentalId===a.rental);
+  const div=document.createElement('div'),p=document.createElement('p');
+  div.textContent=a.fid+' · '+(fleet.find(f=>f.id===a.fid)?.workroom||'')+' · '+a.vendor+' · '+a.ref+' · '+fmtDate(a.day)+' · '+fmtMoney(a.total);
+  p.textContent=[assets.length?'Posted asset '+fmtMoney(sum(assets))+' (GL '+assets.map(cap222GL).join(', ')+')':'',ops.length?'Operating charges posted '+fmtMoney(sum(ops)):'',left>0?'Awaiting NetSuite '+fmtMoney(left):left<0?'Posting difference '+fmtMoney(-left):'Fully posted',a.rental?'Rental line '+fmtMoney(a.part)+' included · '+(rental?.rentalStatus==='Returned'?'returned '+fmtDate(rental.endDate):'return not saved'):''].filter(Boolean).join(' · ');
+  div.append(p);
+  if(serviceAttachmentMap?.[a.spId]?.length){const b=document.createElement('button');b.className='copy-btn';b.textContent='View invoice';b.onclick=()=>openServiceAttachment(a.spId,0);div.append(b)}
+  host.append(div);
+ }
+}
+async function cap222Save(token,c,a,file){
+ const fid=c.base.forkliftId,vendor=c.latest.vendor||c.base.vendor;
+ const events=(await loadGenericItems(token,SERVICE_LIST_API)).map(mapServiceEvent);
+ if(!events.some(e=>e.eventId===a.caseId&&e.forkliftId===fid))throw Error('Case changed. Refresh first.');
+ const prior=events.filter(e=>e.forkliftId===fid&&(fm2Doc(e.reference)===fm2Doc(a.ref)||e.eventId==='CAPINV-'+c.base.spId+'-'+encodeURIComponent(fm2Doc(a.ref))));
+ if(a.rental&&events.some(e=>{const saved=cap222Read(e);return saved&&saved.rental===a.rental&&fm2Doc(saved.ref)!==fm2Doc(a.ref)}))throw Error('That rental is already linked to a different asset invoice.');
+ const old=prior.map(cap222Read).find(Boolean);
+ if(prior.length&&(!old||prior.length!==1||['caseId','day','total','rental','pickup','part'].some(k=>old[k]!==a[k])))throw Error('An invoice with this number already exists on this forklift. No duplicate was saved.');
+ let raw,r;
+ if(a.rental){
+  raw=(await loadGenericItems(token,RENTAL_LIST_API)).find(i=>i.Title===a.rental);
+  if(!raw||!raw.__metadata?.etag)throw Error('Rental version unavailable. Refresh before saving.');
+  r=mapRental(raw);
+  if(r.forkliftId!==fid||fm2CaseIdFromNotes(r.notes)!==a.caseId||r.startDate>a.pickup||a.pickup>todayISO()||r.rentalStatus==='Cancelled'||r.invoice&&fm2Doc(r.invoice)!==fm2Doc(a.ref)||r.cost>0&&Math.abs(r.cost-a.part)>.005||r.endDate&&r.endDate!==a.pickup||r.accountingStatus===FM_POSTED&&!old)throw Error('The rental already has different details. Nothing was overwritten.');
+  for(const label of ['Status','End Date','Cost','Cost Status','Invoice / Work Order'])if(!rentalFieldMap[normalizeLabel(label)])throw Error('Rental field unavailable: '+label);
+ }
+ if(!serviceFieldMap[normalizeLabel('Invoice / Work Order')])throw Error('Invoice reference field unavailable.');
+ const eventId='CAPINV-'+c.base.spId+'-'+encodeURIComponent(fm2Doc(a.ref));
+ let id=old?.spId;
+ if(!id){
+  const item=await createServiceEventRecord(token,{eventId,forkliftId:fid,date:a.day,type:'Work Order / Hours',vendor,workroom:c.base.workroom,reference:a.ref,description:'Asset improvement · '+fmtMoney(a.total)+' · '+a.ref,notes:'Repair Case ID: '+a.caseId+' | CAPITAL_INVOICE_V1='+JSON.stringify(a),rentalRequired:false},[]);
+  id=item.Id;
+ }
+ const files=await listServiceAttachments(token,id);
+ if(!files.length)await uploadAttachment(token,SERVICE_LIST_API,id,file);
+ else if(!files.some(x=>x.name===file.name))throw Error('This asset invoice already has a different PDF. Nothing was replaced.');
+ if(r&&!(r.rentalStatus==='Returned'&&r.costStatus==='Complete'&&r.invoice===a.ref&&r.endDate===a.pickup&&r.cost===a.part)){
+  const body={__metadata:{type:await listEntityType(token,RENTAL_LIST_API)}};
+  for(const [k,v] of Object.entries({'Status':'Returned','End Date':a.pickup,'Cost':a.part,'Cost Status':'Complete','Invoice / Work Order':a.ref,'Accounting Status':FM_NO_FIN,'Reconciliation Notes':'Rental line included in asset invoice '+a.ref+' · no separate forecast'}))fieldAssign(body,rentalFieldMap,rentalFieldMeta,k,v);
+  if(body[rentalFieldMap[normalizeLabel('Status')]]!=='Returned'||body[rentalFieldMap[normalizeLabel('Cost Status')]]!=='Complete')throw Error('Rental choices are unavailable.');
+  const resp=await fetch(RENTAL_LIST_API+'/items('+r.spId+')',{method:'POST',headers:{Accept:'application/json;odata=verbose','Content-Type':'application/json;odata=verbose',Authorization:'Bearer '+token,'X-HTTP-Method':'MERGE','IF-MATCH':raw.__metadata.etag},body:JSON.stringify(body)});
+  if(!resp.ok)throw Error('Invoice saved. Rental update failed (HTTP '+resp.status+').');
+ }
+ return id;
+}
+(()=>{
+ const dlg=document.getElementById('cap222');
+ if(!dlg)return;
+ const form=dlg.querySelector('form'),f=form.elements,msg=form.querySelector('[role=status]'),save=form.querySelector('[type=submit]');
+ let cases=[],links=[],busy=false;
+ const selected=()=>cases.find(c=>c.base.eventId===f.job.value);
+ function rental(){
+  const r=links.find(r=>r.rentalId===f.rent.value),u=selected()?.updates.slice().reverse().find(e=>e.serviceType==='Repair Update'&&/rental (?:was )?picked up/i.test(e.description));
+  f.pickup.required=f.part.required=!!r;f.pickup.disabled=f.part.disabled=!r;
+  f.pickup.value=r?.endDate||'';
+  if(r&&u&&!r.endDate&&/yesterday/i.test(u.description))f.pickup.value=fm29DateAdd(u.serviceDate,-1);
+  f.pickup.min=r?.startDate||'';f.pickup.max=todayISO();
+ }
+ function selectCase(){
+  const c=selected();links=c?rentals.filter(r=>r.forkliftId===c.base.forkliftId&&fm2CaseIdFromNotes(r.notes)===c.base.eventId&&r.rentalStatus!=='Cancelled'):[];
+  f.rent.replaceChildren(new Option('No rental included',''),...links.map(r=>new Option(r.vendor+' · '+r.startDate+' · '+r.rentalStatus,r.rentalId)));
+  if(links.length===1&&links[0].rentalStatus==='Active')f.rent.value=links[0].rentalId;
+  form.querySelector('section').hidden=!links.length;rental();
+ }
+ f.job.onchange=selectCase;f.rent.onchange=rental;
+ document.getElementById('cap222Open').onclick=()=>{
+  cases=repairCaseBundles().filter(c=>!fm29CaseCancelled(c)).sort((a,b)=>b.base.serviceDate.localeCompare(a.base.serviceDate));
+  form.reset();msg.textContent='';
+  f.job.replaceChildren(new Option('Choose a repair',''),...cases.map(c=>new Option(c.base.forkliftId+' · '+c.base.workroom+' · '+c.base.serviceDate+' · '+c.base.description.slice(0,60),c.base.eventId)));
+  const pending=cases.filter(c=>fm29CaseClosed(c)&&rentals.some(r=>r.rentalStatus==='Active'&&fm2CaseIdFromNotes(r.notes)===c.base.eventId));
+  if(pending.length===1)f.job.value=pending[0].base.eventId;
+  selectCase();dlg.showModal();
+ };
+ form.querySelector('[type=button]').onclick=()=>{if(!busy)dlg.close()};
+ dlg.oncancel=e=>{if(busy)e.preventDefault()};
+ f.pdf.onchange=async()=>{
+  const file=f.pdf.files[0];if(!file)return;
+  save.disabled=true;msg.textContent='Reading PDF…';for(const k of ['ref','day','total','part'])f[k].value='';
+  try{
+   const text=await pdfText(file);if(f.pdf.files[0]!==file)return;
+   const fields=cap222Parse(text,file.name);
+   const found=cases.filter(c=>{const sn=fleet.find(f=>f.id===c.base.forkliftId)?.serial;return sn&&sn.length>=7&&nsNorm(text).includes(nsNorm(sn))});
+   if(found.length===1){f.job.value=found[0].base.eventId;selectCase()}
+   for(const k of Object.keys(fields))f[k].value=fields[k];
+   msg.textContent='Confirm the selected repair, invoice total and pickup date before saving.';
+  }catch{msg.textContent='Enter invoice details below. The PDF will still be attached.'}finally{save.disabled=false}
+ };
+ form.onsubmit=async e=>{
+  e.preventDefault();if(busy)return;
+  const c=selected(),file=f.pdf.files[0],a={caseId:f.job.value,day:f.day.value,ref:f.ref.value.trim(),total:Number(f.total.value),rental:f.rent.value,pickup:f.rent.value?f.pickup.value:'',part:f.rent.value?Number(f.part.value):0};
+  if(!c||!a.ref||/[{}|]/.test(a.ref)||a.part>a.total||a.day<c.base.serviceDate){msg.textContent='Check case, dates and amounts.';return}
+  busy=true;save.disabled=true;msg.textContent='Saving invoice and verifying the attachment…';
+  const fields=[...f].filter(x=>!x.disabled);fields.forEach(x=>x.disabled=true);
+  try{
+   const token=await getToken(),id=await cap222Save(token,c,a,file);
+   await loadData(true);
+   if(!cap222All().some(x=>x.spId===id)||a.rental&&!rentals.some(r=>r.rentalId===a.rental&&r.rentalStatus==='Returned'&&r.costStatus==='Complete'&&r.endDate===a.pickup))throw Error('Could not verify the saved record. Refresh to check the result.');
+   dlg.close();alert('Invoice '+a.ref+' saved to '+c.base.forkliftId+'.'+(a.rental?' Rental returned.':'')+' NetSuite posting is tracked separately.');
+  }catch(err){msg.textContent=err.message+' Retry with the same invoice number to resume a partial save.'}
+  finally{busy=false;fields.forEach(x=>x.disabled=false);save.disabled=false}
+ };
+ const service=renderServiceView;
+ renderServiceView=function(...args){const result=service.apply(this,args);cap222Render(document.getElementById('cap222Service'));cap222Render(document.getElementById('cap222Tx'));return result};
+ const detail=fm2RenderForkliftFinance;
+ fm2RenderForkliftFinance=function(f,...args){const result=detail.call(this,f,...args),sec=document.getElementById('ff-financial-section');if(f&&sec){let el=document.getElementById('cap222Detail');if(!el){el=document.createElement('div');el.className='caplist222';el.id='cap222Detail';sec.append(el)}cap222Render(el,f.id)}return result};
+ const help=document.querySelector('#view-help .help-topic');if(help)help.insertAdjacentHTML('beforebegin','<details class="help-topic"><summary>Asset invoices and included rentals</summary><div class="help-body">In Service / Hours choose Record asset invoice for an improvement Accounting expects to capitalize. Select the case and PDF, enter the full invoice total and select a rental only if returned and included. The pickup date closes that rental. The rental line is informational. Do not upload the same invoice a second time. The asset section shows expected costs separately. Identified asset postings from a NetSuite import appear separately from operating costs. Charges actually posted to 6022 or 6023 still count. An operating-only export cannot confirm an asset posting.</div></details>');
+ window.FM_FINANCIAL_REVAMP_VERSION='2.22';
+})();
+</script>
+</body></html>
