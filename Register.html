@@ -7187,6 +7187,9 @@ fm29RepairFinancialState=function(c){
   return {...st,packageInfo:pkg,expectedTotal:pkg.total,remaining,resolved:st.closed&&remaining===0&&!billed.length};
  });
 };
+function resolution224(c){
+ return c.updates.filter(e=>e.serviceType==='Repair Update').at(-1)?.eventId||c.base.eventId;
+}
 function evaluate(d,ym){
  const r={...d,baseAmount:d.amount,origin:d.ym,group:planned,info:d.basis||'',included:true};
  const c=d.sourceType==='Repair Case'?cached('cases',()=>new Map(repairCaseBundles().map(c=>[c.base.eventId,c]))).get(d.sourceId):null;
@@ -7217,6 +7220,7 @@ function evaluate(d,ym){
   const st=cached('state'+d.sourceId,()=>fm29RepairFinancialState(c)),f=fleet.find(f=>f.id===d.forkliftId);
   const disposed=/retired|disposed|scrapped|sold/i.test([c.status,f?.status].join(' '));
   if(st.closed&&!st.actualRows.length&&!st.pending.length){r.group=vendor;r.upload=c.base.eventId;r.info='Completed '+(c.latest.serviceDate||'')+' · '+r.info}
+  if(r.upload&&!disposed&&!st.approved&&!st.packageInfo)r.estimateEvent=resolution224(c);
   if(disposed||st.closed&&(st.actualRows.length||st.pending.length)&&!st.packageInfo)r.included=false;
   if(st.packageInfo){
     r.info='Combined repair and rental estimate from '+st.packageInfo.date+' · '+fmtMoney(st.packageInfo.total)+' less subsequent charges';
@@ -7229,7 +7233,11 @@ function evaluate(d,ym){
   if(linked&&approvedPackage(linked)&&/historical rental fallback/i.test(d.basis)&&!(Number(rental.cost)>0))r.included=false;
  }
  const a=decisions().get(key(d));
- if(a&&a.mode!=='reset'&&a.base===cents(d.amount)&&a.fid===d.forkliftId){
+ if(a?.mode==='omitEstimate'){
+   if(r.estimateEvent&&r.estimateEvent===a.event&&a.fid===d.forkliftId){
+    r.omitted=true;r.included=false;r.info=a.reason;r.group=off;
+   }
+ }else if(a&&a.mode!=='reset'&&a.base===cents(d.amount)&&a.fid===d.forkliftId){
    r.manual=true;r.included=a.amount>0&&(!a.to||ym>=a.to);
    r.amount=a.amount;r.group=r.included?(isBill(d)?accounting:planned):off;
    if(r.included&&r.upload)r.group=vendor;
@@ -7242,7 +7250,12 @@ function evaluate(d,ym){
 function queue(ym){return cached('queue'+ym,()=>{
  if(budgetCloseInfo(ym).closed)return [];
  const list=collect(ym).filter(d=>!cap222All().some(a=>a.fid===d.forkliftId&&((d.sourceType==='Repair Case'&&d.sourceId===a.caseId)||(a.rental&&d.sourceType==='Rental'&&(d.sourceId===a.rental||String(d.sourceId).startsWith(a.rental+':'))))));
- if(budgetIsPrior(ym))return list.map(d=>({...d,group:isBill(d)?accounting:planned,included:true,info:d.basis}));
+ if(budgetIsPrior(ym))return list.filter(d=>{
+  const a=decisions().get(key(d));
+  if(a?.mode!=='omitEstimate'||a.fid!==d.forkliftId||a.from>ym||d.sourceType!=='Repair Case'||isBill(d))return true;
+  const c=repairCaseBundles().find(c=>c.base.eventId===d.sourceId);
+  return !c||resolution224(c)!==a.event||!!fm29ApprovedEstimate(c);
+ }).map(d=>({...d,group:isBill(d)?accounting:planned,included:true,info:d.basis}));
  if(ym!==now()&&[...decisions().values()].some(a=>a.to===ym)){
   for(const d of collect(now()))if(decisions().get(key(d))?.to===ym&&!list.some(z=>key(z)===key(d)))list.push(d);
  }
@@ -7253,6 +7266,22 @@ const summary=budgetSummary;
 budgetSummary=ym=>batch(()=>cached('summary'+ym,()=>summary(ym)));
 const all=budgetAllForecasts;
 budgetAllForecasts=()=>batch(()=>all());
+let saving224=false;
+async function setEstimate(d,omit){
+ if(saving224||!d.estimateEvent)return;
+ const action=omit?'Remove':'Restore';
+ if(!confirm(action+' the '+fmtMoney(d.baseAmount)+' estimate for '+d.forkliftId+' · '+d.workroom+'? The repair stays in history. Any later invoice or NetSuite charge still counts.'))return;
+ saving224=true;
+ try{
+  const token=await getToken();
+  const entry={v:219,mode:omit?'omitEstimate':'reset',from:now(),event:d.estimateEvent,fid:d.forkliftId,base:cents(d.baseAmount),amount:omit?0:d.baseAmount,reason:omit?'No invoice received. Billing unconfirmed.':'Estimate restored.'};
+  await budgetWriteForecastHistory(token,{sourceType:'Repair Case',sourceId:key(d),account:d.account,ym:now(),forkliftId:d.forkliftId,amount:entry.amount,vendor:d.vendor,confidence:'Medium',autoManual:'Manual Override',forecastType:'Revised Estimate',overrideReason:entry.reason,notes:JSON.stringify(entry)});
+  const saved=decisions().get(key(d));
+  if(saved?.mode!==entry.mode||saved.event!==entry.event)throw Error('Refresh to check the saved estimate.');
+  renderBudget();renderServiceView();
+ }catch(e){alert('Could not confirm the forecast change. '+e.message)}
+ finally{saving224=false}
+}
 const labels=['Open forecast',vendor,accounting,planned];
 function draw(panel,ym){
  const x=budgetSummary(ym),rows=x.drivers.slice().sort((a,b)=>labels.indexOf(a.group)-labels.indexOf(b.group)||b.amount-a.amount);
@@ -7271,14 +7300,30 @@ function draw(panel,ym){
   function button(label,fn){const b=document.createElement('button');b.className='copy-btn';b.textContent=label;b.onclick=fn;tr.lastChild.append(b)}
   if(d.upload&&d.included){
     button('Upload Invoice',()=>fm212OpenCompletedRepairInvoice(d.upload));
+    if(d.estimateEvent&&ym===now())button('Remove estimate',()=>setEstimate(d,true));
   }
  }
  if(!body.rows.length)body.innerHTML='<tr><td colspan="5">No open items for this month.</td></tr>';
+ const removed=ym===now()?queue(ym).filter(x=>x.omitted):[];
+ if(removed.length){
+  const box=document.createElement('details'),title=document.createElement('summary');
+  title.textContent='Removed estimates ('+removed.length+') · excluded from forecast';
+  title.style.cssText='cursor:pointer;padding:10px 0;color:#164e7c';box.append(title);
+  for(const d of removed){
+   const row=document.createElement('div');row.style.cssText='display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:6px';
+   row.textContent=[d.forkliftId,d.workroom,d.vendor,d.date,fmtMoney(d.baseAmount),d.info].filter(Boolean).join(' · ');
+   for(const [label,fn] of [['Restore estimate',()=>setEstimate(d,false)],['Upload Invoice',()=>fm212OpenCompletedRepairInvoice(d.upload)]]){
+    const b=document.createElement('button');b.className='copy-btn';b.textContent=label;b.onclick=fn;row.append(b);
+   }
+   box.append(row);
+  }
+  panel.append(box);
+ }
 }
 const originalHistory=fm21HistoryRows;
 fm21HistoryRows=ym=>originalHistory(ym).map(h=>{
  if(!String(h.sourceRecordId).startsWith('FOLLOW219:'))return h;
- try{const a=JSON.parse(h.notes);return {...h,notes:'Review · '+a.mode+' · '+a.reason+(a.to?' · '+a.to:'')+' · original '+fmtMoney(a.base/100)}}catch{return h}
+ try{const a=JSON.parse(h.notes);return {...h,notes:(a.event?'Estimate':('Review · '+a.mode))+' · '+a.reason+(a.to?' · '+a.to:'')+' · original '+fmtMoney(a.base/100)}}catch{return h}
 });
 const service=renderServiceView,budget=renderBudget;
 renderServiceView=function(...args){return batch(()=>{
@@ -7306,7 +7351,7 @@ renderBudget=function(...args){return batch(()=>{
  return r;
 })};
 const help=document.querySelector('#view-help .help-topic');
-if(help)help.insertAdjacentHTML('beforebegin','<details class="help-topic"><summary>Open costs and month-end matching</summary><div class="help-body"><p>Import NetSuite transactions, upload the completed monthly budget and close as usual. No individual forecast approvals are required. The annual budget sets targets only. Open costs show outstanding amounts in both accounts. Posted transactions count against their imported forklift even without a PDF.</p><p>Matching uses invoice numbers and repair records. Equal amounts alone do not merge visits. Unnumbered entries tied to a posted repair or disposed lift leave the forecast after a complete close. This does not mark them paid. Documented pending invoices remain until matched. A combined approved quote that explicitly includes rental replaces the historical rental estimate. Posted charges take precedence.</p></div></details>');
+if(help)help.insertAdjacentHTML('beforebegin','<details class="help-topic"><summary>Open costs and month-end matching</summary><div class="help-body"><p>For a completed repair awaiting a vendor invoice, use <b>Remove estimate</b> to exclude an app estimate from the open forecast. This keeps the repair history and does not confirm free service. Expand <b>Removed estimates</b> to restore it or attach a late invoice. NetSuite charges still count.</p><p>Import NetSuite transactions, upload the completed monthly budget and close as usual. No individual forecast approvals are required. The annual budget sets targets only. Open costs show outstanding amounts in both accounts. Posted transactions count against their imported forklift even without a PDF.</p><p>Matching uses invoice numbers and repair records. Equal amounts alone do not merge visits. Unnumbered entries tied to a posted repair or disposed lift leave the forecast after a complete close. This does not mark them paid. Documented pending invoices remain until matched. A combined approved quote that explicitly includes rental replaces the historical rental estimate. Posted charges take precedence.</p></div></details>');
 window.FM_FINANCIAL_REVAMP_VERSION='2.21';
 const repairHelp=[...document.querySelectorAll('.help-topic summary')].find(el=>el.textContent.startsWith('Repair Cases'));
 repairHelp?.parentElement?.querySelector('.help-body')?.insertAdjacentHTML('afterbegin','<p><b>Automatic return to Active.</b> Saving Repaired / Resolved restores a lift taken down by the repair workflow when no other repair keeps it down. Refresh also corrects missed returns using the original resolution date. Choose Leave unchanged or Down / Unusable to hold the lift out of service. Invoices and accounting do not release a lift.</p>');
@@ -7505,7 +7550,7 @@ async function cap222Save(token,c,a,file){
  const detail=fm2RenderForkliftFinance;
  fm2RenderForkliftFinance=function(f,...args){const result=detail.call(this,f,...args),sec=document.getElementById('ff-financial-section');if(f&&sec){let el=document.getElementById('cap222Detail');if(!el){el=document.createElement('div');el.className='caplist222';el.id='cap222Detail';sec.append(el)}cap222Render(el,f.id)}return result};
  const help=document.querySelector('#view-help .help-topic');if(help)help.insertAdjacentHTML('beforebegin','<details class="help-topic"><summary>Asset invoices and included rentals</summary><div class="help-body">In Service / Hours choose Record asset invoice for an improvement Accounting expects to capitalize. Select the case and PDF, enter the full invoice total and select a rental only if returned and included. The pickup date closes that rental. The rental line is informational. Do not upload the same invoice a second time. The asset section shows expected costs separately. Identified asset postings from a NetSuite import appear separately from operating costs. Charges actually posted to 6022 or 6023 still count. An operating-only export cannot confirm an asset posting.</div></details>');
- window.FM_FINANCIAL_REVAMP_VERSION='2.23';
+ window.FM_FINANCIAL_REVAMP_VERSION='2.24';
 })();
 </script>
 </body></html>
